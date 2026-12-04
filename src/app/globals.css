@@ -1,0 +1,64 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  background-color: #080a0d;
+  color: #e6eaf2;
+  font-feature-settings: "rlig" 1, "calt" 1;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background-color: rgba(34, 184, 207, 0.28);
+  color: #ffffff;
+}
+
+/* Custom restrained dark scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #080a0d;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1e2532;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #2a3446;
+}
+
+/* Align Solana Wallet Adapter button cleanly with ParityX institutional terminal bar */
+.parityx-wallet-btn .wallet-adapter-button {
+  height: 28px !important;
+  padding: 0 10px !important;
+  font-family: var(--font-geist-mono), ui-monospace, monospace !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  line-height: 26px !important;
+  border-radius: 0px !important;
+  background-color: #121720 !important;
+  border: 1px solid #2a3446 !important;
+  color: #e6eaf2 !important;
+}
+
+.parityx-wallet-btn .wallet-adapter-button:hover {
+  background-color: #171d28 !important;
+  border-color: #22b8cf !important;
+}
+
+.wallet-adapter-modal-wrapper {
+  background-color: #0d1016 !important;
+  border: 1px solid #2a3446 !important;
+  border-radius: 0px !important;
+  font-family: var(--font-geist-sans), sans-serif !important;
+  max-width: calc(100vw - 24px) !important;
+}
