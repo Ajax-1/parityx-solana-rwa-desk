@@ -1,5 +1,6 @@
 # ParityX — Institutional Solana 24/7 Tokenized Equity Parity, Basis Hedge & Execution Desk
 
+> **Live Demo**: https://parityx-solana-rwa-desk.vercel.app  
 > **Track**: Long Tail: Trading & Financial Markets with CoinGecko Data (CoinGecko × Superteam Hackathon)  
 > **Core Thesis**: *"Are the numbers right, and is the risk handled?"* — ParityX eliminates phantom corporate-action arbitrage illusions on Solana tokenized equities (`xStocks`), prices real post-friction Cash-and-Carry basis against 24/7 perpetual CLOBs, detects Prop-AMM liquidity cliffs, optimizes Almgren-Chriss TWAP splits, and verifies every order inside Solana Mainnet's BPF runtime with zero capital required.
 
