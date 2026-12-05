@@ -40,7 +40,8 @@ export async function fetchWithCache<T>(
   key: string,
   ttlMs: number,
   fetcher: () => Promise<T>,
-  maxStaleMs: number = 30 * 60 * 1000
+  maxStaleMs: number = 30 * 60 * 1000,
+  shouldCache?: (value: T) => boolean
 ): Promise<CachedResult<T>> {
   const now = Date.now();
   const existing = memoryStore.get(key) as CacheEntry<T> | undefined;
@@ -64,13 +65,15 @@ export async function fetchWithCache<T>(
       const fresh = await fetcher();
       const completedNow = Date.now();
       const cachedAtIso = new Date(completedNow).toISOString();
-      pruneMemoryStore(completedNow);
-      memoryStore.set(key, {
-        value: fresh,
-        expiresAtMs: completedNow + ttlMs,
-        staleUntilMs: completedNow + ttlMs + maxStaleMs,
-        cachedAtIso,
-      });
+      if (!shouldCache || shouldCache(fresh)) {
+        pruneMemoryStore(completedNow);
+        memoryStore.set(key, {
+          value: fresh,
+          expiresAtMs: completedNow + ttlMs,
+          staleUntilMs: completedNow + ttlMs + maxStaleMs,
+          cachedAtIso,
+        });
+      }
       return {
         data: fresh,
         fromCache: false,

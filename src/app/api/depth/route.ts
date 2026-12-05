@@ -3,6 +3,7 @@ import {
   getAssetBySymbol,
   SOLANA_USDC_DECIMALS,
   SOLANA_USDC_MINT,
+  XSTOCK_ASSETS,
 } from '@/lib/assets';
 import {
   computeHourlyLogReturnVolatility,
@@ -64,19 +65,26 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const cacheKey = `api:depth:${asset.symbol}:${sideParam}:${customNotional}`;
+    const isStandardNotional = STANDARD_LADDER_USD.includes(customNotional);
+    const cacheKey = isStandardNotional
+      ? `api:depth:std:${asset.symbol}:${sideParam}`
+      : `api:depth:${asset.symbol}:${sideParam}:${customNotional}`;
+
     const cached = await fetchWithCache<DepthApiResponse>(
       cacheKey,
-      20_000,
+      45_000,
       async () => {
+        const allMints = XSTOCK_ASSETS.map((a) => a.solanaMint);
         const [t22Map, onchainMulti] = await Promise.all([
-          getToken2022MintTelemetryMap([asset]),
-          getSolanaOnchainMultiTokens([asset.solanaMint]),
+          getToken2022MintTelemetryMap(XSTOCK_ASSETS),
+          getSolanaOnchainMultiTokens(allMints),
         ]);
 
         const t22 = t22Map.get(asset.solanaMint)!;
         const mult = t22.activeMultiplier;
-        const ocEntry = onchainMulti.data.data?.[0];
+        const ocEntry = (onchainMulti.data.data ?? []).find(
+          (entry) => entry.attributes.address === asset.solanaMint
+        );
         const poolReserveUsd = Number(
           ocEntry?.attributes?.total_reserve_in_usd ?? 0
         );
@@ -89,7 +97,7 @@ export async function GET(req: NextRequest) {
             ''
           ) ?? null;
 
-        const allNotionals = STANDARD_LADDER_USD.includes(customNotional)
+        const allNotionals = isStandardNotional
           ? [...STANDARD_LADDER_USD]
           : [...STANDARD_LADDER_USD, customNotional].sort((a, b) => a - b);
 
@@ -98,43 +106,84 @@ export async function GET(req: NextRequest) {
         const outputMint =
           sideParam === 'BUY' ? asset.solanaMint : SOLANA_USDC_MINT;
 
-        // Quote all ladder rungs (staggered in waves of 3 to avoid Jupiter free-tier burst 429s) + hourly OHLCV in parallel
+        // Sliding 3-worker concurrency pool + targeted missing-rung recovery so a single 429 never stalls 20-30s or drops a rung
+        const quoteSingleRung = async (
+          notional: number,
+          isAnchorOrTarget: boolean,
+          maxAttempts: number
+        ) => {
+          const amountRaw =
+            sideParam === 'BUY'
+              ? String(
+                  Math.round(notional * Math.pow(10, SOLANA_USDC_DECIMALS))
+                )
+              : usdNotionalToRawSellUnits(
+                  notional,
+                  approxCalibratedRef,
+                  mult,
+                  asset.decimals
+                );
+          return fetchJupiterQuote({
+            inputMint,
+            outputMint,
+            amountRaw,
+            slippageBps: notional >= 25_000 ? 300 : 150,
+            timeoutMs: isAnchorOrTarget ? 3_200 : 2_800,
+            maxAttempts,
+            ttlMs: 45_000,
+          });
+        };
+
         const quoteAllRungs = async () => {
-          const out: Array<{
+          const results = new Array<{
             notional: number;
             q: Awaited<ReturnType<typeof fetchJupiterQuote>> | null;
-          }> = [];
-          for (let i = 0; i < allNotionals.length; i += 3) {
-            const batch = allNotionals.slice(i, i + 3);
-            const batchRes = await Promise.all(
-              batch.map(async (notional) => {
-                const amountRaw =
-                  sideParam === 'BUY'
-                    ? String(
-                        Math.round(notional * Math.pow(10, SOLANA_USDC_DECIMALS))
-                      )
-                    : usdNotionalToRawSellUnits(
-                        notional,
-                        approxCalibratedRef,
-                        mult,
-                        asset.decimals
-                      );
+          }>(allNotionals.length);
+          let cursor = 0;
+          const workerCount = Math.min(3, allNotionals.length);
+
+          await Promise.all(
+            Array.from({ length: workerCount }, async (_, workerIdx) => {
+              if (workerIdx > 0) {
+                await new Promise((r) => setTimeout(r, workerIdx * 60));
+              }
+              while (true) {
+                const idx = cursor++;
+                if (idx >= allNotionals.length) break;
+                const notional = allNotionals[idx];
+                const isAnchorOrTarget =
+                  idx === 0 || notional === customNotional;
                 try {
-                  const q = await fetchJupiterQuote({
-                    inputMint,
-                    outputMint,
-                    amountRaw,
-                    slippageBps: notional >= 25_000 ? 300 : 150,
-                  });
-                  return { notional, q };
+                  const q = await quoteSingleRung(notional, isAnchorOrTarget, 2);
+                  results[idx] = { notional, q };
                 } catch {
-                  return { notional, q: null };
+                  results[idx] = { notional, q: null };
                 }
-              })
-            );
-            out.push(...batchRes);
+              }
+            })
+          );
+
+          // If 1–2 rungs missed due to a momentary burst 429 while others succeeded, recover them after a 480ms cooldown
+          const missingIndices = results
+            .map((item, idx) => (item?.q === null ? idx : -1))
+            .filter((idx) => idx >= 0);
+          if (
+            missingIndices.length > 0 &&
+            missingIndices.length < allNotionals.length
+          ) {
+            await new Promise((r) => setTimeout(r, 480));
+            for (const idx of missingIndices) {
+              const notional = allNotionals[idx];
+              try {
+                const q = await quoteSingleRung(notional, true, 1);
+                results[idx] = { notional, q };
+              } catch {
+                // Keep null if upstream genuinely has no route at this size
+              }
+            }
           }
-          return out;
+
+          return results;
         };
 
         const [rawQuotes, ohlcvRes] = await Promise.all([
@@ -155,7 +204,7 @@ export async function GET(req: NextRequest) {
           );
         }
 
-        // First rung ($100) establishes calibrated top-of-book mid reference
+        // Micro rung ($100 / <=$1,000) establishes calibrated top-of-book mid reference; never anchor mid to a slipped >=$5k rung
         const firstItem = validQuotes[0];
         const firstMetrics = computeJupiterExecutionMetrics({
           side: sideParam,
@@ -168,7 +217,10 @@ export async function GET(req: NextRequest) {
           jupPriceImpactDecimal: firstItem.q.priceImpactPct,
           topOfBookCalibratedPriceUsd: 0,
         });
-        const topOfBookPriceUsd = firstMetrics.calibratedExecPriceUsd;
+        const topOfBookPriceUsd =
+          firstItem.notional <= 1_000
+            ? firstMetrics.calibratedExecPriceUsd
+            : approxCalibratedRef;
 
         let prevImpact: number | null = null;
         let cliffDetectedAtUsd: number | null = null;
@@ -257,14 +309,33 @@ export async function GET(req: NextRequest) {
           insufficientVolSample: volStats.insufficientSample,
           fetchedAtIso: new Date().toISOString(),
         };
-      }
+      },
+      30 * 60 * 1000,
+      (res) =>
+        res.ladder.length === STANDARD_LADDER_USD.length &&
+        (isStandardNotional || res.customQuote !== null)
     );
 
-    return NextResponse.json(cached.data, {
-      headers: {
-        'Cache-Control': 'public, s-maxage=20, stale-while-revalidate=40',
+    const resolvedCustomQuote = isStandardNotional
+      ? cached.data.ladder.find((r) => r.notionalUsd === customNotional) ?? null
+      : cached.data.customQuote;
+    const isCompleteLadder =
+      cached.data.ladder.length === STANDARD_LADDER_USD.length &&
+      resolvedCustomQuote !== null;
+
+    return NextResponse.json(
+      {
+        ...cached.data,
+        customQuote: resolvedCustomQuote,
       },
-    });
+      {
+        headers: {
+          'Cache-Control': isCompleteLadder
+            ? 'public, s-maxage=45, stale-while-revalidate=120'
+            : 'no-store',
+        },
+      }
+    );
   } catch (err) {
     const message =
       err instanceof Error ? err.message : 'Failed to compute liquidity depth';

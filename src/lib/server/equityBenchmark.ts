@@ -35,7 +35,8 @@ function parseCleanPrice(val: unknown): number | null {
 
 export function parseQuoteIsoTimestamp(
   raw: string | number | undefined | null,
-  fallbackIso: string
+  fallbackIso: string,
+  options?: { dateOnlyCloseHourEt?: 16 | 20 }
 ): string {
   if (!raw) return fallbackIso;
   if (typeof raw === 'number') {
@@ -44,7 +45,7 @@ export function parseQuoteIsoTimestamp(
     return Number.isNaN(d.getTime()) ? fallbackIso : d.toISOString();
   }
   const str = String(raw).trim();
-  // If date-only YYYY-MM-DD, interpret as 16:00 America/New_York regular close (DST-aware: 20:00Z EDT vs 21:00Z EST)
+  // If date-only YYYY-MM-DD, interpret as 16:00 ET regular close (or 20:00 ET extended-hours close for POST_MKT)
   if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
     const probeEdt = new Date(`${str}T20:00:00.000Z`);
     if (Number.isNaN(probeEdt.getTime())) return fallbackIso;
@@ -53,42 +54,251 @@ export function parseQuoteIsoTimestamp(
       hour: '2-digit',
       hour12: false,
     }).format(probeEdt);
-    const closeDate =
+    const regCloseDate =
       nyHour === '16' ? probeEdt : new Date(`${str}T21:00:00.000Z`);
-    return Number.isNaN(closeDate.getTime()) ? fallbackIso : closeDate.toISOString();
+    if (Number.isNaN(regCloseDate.getTime())) return fallbackIso;
+    const targetDate =
+      options?.dateOnlyCloseHourEt === 20
+        ? new Date(regCloseDate.getTime() + 4 * 3600_000)
+        : regCloseDate;
+    return targetDate.toISOString();
   }
   const parsed = new Date(str);
   return Number.isNaN(parsed.getTime()) ? fallbackIso : parsed.toISOString();
 }
 
+export type WeekdayShort = 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri';
+
+export type UsTapeSessionLabel =
+  | 'Pre-Mkt'
+  | 'Ext-Hrs'
+  | 'Reg-Live'
+  | 'Reg-Close'
+  | `${WeekdayShort} Ext-Hrs`
+  | `${WeekdayShort} Close`;
+
 export interface UsTapeSelectionResult {
   priceUsd: number;
   regularCloseUsd: number | null;
   quoteTimestampIso: string;
-  sessionLabel: 'Pre-Mkt' | 'Ext-Hrs' | 'Reg-Live' | 'Reg-Close';
+  sessionLabel: UsTapeSessionLabel;
+}
+
+interface NyCalendarParts {
+  ymd: string;
+  weekday: 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat' | 'Sun';
+  hour: number;
+  minute: number;
+  second: number;
+  secondsOfDay: number;
+}
+
+const NY_PARTS_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+function getNyCalendarParts(date: Date): NyCalendarParts {
+  const parts = NY_PARTS_FORMATTER.formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+  const year = get('year') || '1970';
+  const month = get('month') || '01';
+  const day = get('day') || '01';
+  const rawWeekday = get('weekday');
+  const weekday = (
+    ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].includes(rawWeekday)
+      ? rawWeekday
+      : 'Fri'
+  ) as NyCalendarParts['weekday'];
+  const hourRaw = Number(get('hour') || 0);
+  const hour = hourRaw === 24 ? 0 : hourRaw;
+  const minute = Number(get('minute') || 0);
+  const second = Number(get('second') || 0);
+  return {
+    ymd: `${year}-${month}-${day}`,
+    weekday,
+    hour,
+    minute,
+    second,
+    secondsOfDay: hour * 3600 + minute * 60 + second,
+  };
+}
+
+function isNyTradingWeekday(
+  weekday: NyCalendarParts['weekday']
+): weekday is WeekdayShort {
+  return weekday !== 'Sat' && weekday !== 'Sun';
+}
+
+function previousTradingWeekday(
+  weekday: NyCalendarParts['weekday']
+): WeekdayShort {
+  switch (weekday) {
+    case 'Tue':
+      return 'Mon';
+    case 'Wed':
+      return 'Tue';
+    case 'Thu':
+      return 'Wed';
+    case 'Fri':
+      return 'Thu';
+    case 'Mon':
+    case 'Sat':
+    case 'Sun':
+    default:
+      return 'Fri';
+  }
+}
+
+function isValidNyExtendedTimestamp(params: {
+  extType: string;
+  rawExtTime: string | number | undefined | null;
+  extTsIso: string;
+  extTsMs: number;
+  regTsMs: number;
+  usSession: MarketSessionType;
+  preMarketBeforeOpenCross: boolean;
+  referenceNowMs: number;
+  nowNy: NyCalendarParts;
+}): boolean {
+  const {
+    extType,
+    rawExtTime,
+    extTsIso,
+    extTsMs,
+    regTsMs,
+    usSession,
+    preMarketBeforeOpenCross,
+    referenceNowMs,
+    nowNy,
+  } = params;
+
+  if (!rawExtTime || !Number.isFinite(extTsMs)) {
+    return false;
+  }
+
+  const rawStr = typeof rawExtTime === 'string' ? rawExtTime.trim() : '';
+  const isDateOnlyExt = /^\d{4}-\d{2}-\d{2}$/.test(rawStr);
+  const extNy = getNyCalendarParts(new Date(extTsIso));
+  const maxAgeMs = 6 * 24 * 3600 * 1000;
+
+  if (extType === 'PRE_MKT') {
+    // Reject all PRE_MKT quotes during weekend closure, after-hours/overnight, or date-only strings
+    if (
+      usSession === 'WEEKEND_CLOSED' ||
+      usSession === 'AFTER_HOURS' ||
+      isDateOnlyExt
+    ) {
+      return false;
+    }
+    if (!isNyTradingWeekday(extNy.weekday)) {
+      return false;
+    }
+    // Valid US Pre-Market window: Mon–Fri 04:00:00 through 09:30:59 ET (up to 09:35:00 ET if primary opening auction is still uncrossed)
+    const maxPreMktSeconds = preMarketBeforeOpenCross
+      ? 9 * 3600 + 35 * 60
+      : 9 * 3600 + 30 * 60 + 59;
+    const inPreMktWindow =
+      extNy.secondsOfDay >= 4 * 3600 &&
+      extNy.secondsOfDay <= maxPreMktSeconds;
+    if (!inPreMktWindow) {
+      return false;
+    }
+    if (extNy.ymd !== nowNy.ymd || extTsMs > referenceNowMs + 5 * 60_000) {
+      return false;
+    }
+    return extTsMs >= regTsMs;
+  }
+
+  if (extType === 'POST_MKT') {
+    if (!isNyTradingWeekday(extNy.weekday)) {
+      return false;
+    }
+    if (isDateOnlyExt) {
+      // CNBC rolls valid prior-session after-hours quotes to date-only YYYY-MM-DD (e.g. Friday POST_MKT over the weekend)
+      return (
+        rawStr <= nowNy.ymd &&
+        referenceNowMs - extTsMs <= maxAgeMs &&
+        extTsMs >= regTsMs
+      );
+    }
+    // Intraday timestamped POST_MKT: strictly Mon–Fri 16:00:00 through 20:05:00 ET
+    const inPostMktWindow =
+      extNy.secondsOfDay >= 16 * 3600 &&
+      extNy.secondsOfDay <= 20 * 3600 + 5 * 60;
+    if (!inPostMktWindow) {
+      return false;
+    }
+    if (
+      extTsMs > referenceNowMs + 5 * 60_000 ||
+      referenceNowMs - extTsMs > maxAgeMs
+    ) {
+      return false;
+    }
+    return extTsMs >= regTsMs;
+  }
+
+  return false;
 }
 
 /**
  * Selects the freshest, collar-validated US equity print across Pre-Market, Regular Hours, and After-Hours.
- * Handles the 09:30:00 ET market-open boundary smoothly: if `usSession === 'REGULAR_HOURS'` has just started
- * and `cnbc.last_time` still reflects yesterday's close (`isDateOnlyReg` or older than today's Pre-Market print),
- * retains the fresh Pre-Market quote until today's opening cross prints.
+ * - Strictly enforces America/New_York exchange session windows on `ExtendedMktQuote` (`PRE_MKT` Mon–Fri 04:00–09:30 ET;
+ *   `POST_MKT` Mon–Fri 16:00–20:05 ET or valid recent trading-day date roll) so weekend/overnight NASDAQ disaster-recovery
+ *   test prints (e.g. Saturday 00:13–01:59 ET fake `PRE_MKT` quotes) are rejected in favor of authentic Friday Post-Mkt / Close.
+ * - Handles the 09:30:00 ET market-open boundary smoothly: if `usSession === 'REGULAR_HOURS'` has just started
+ *   and `cnbc.last_time` still reflects yesterday's close (`isDateOnlyReg` or older than today's Pre-Market print),
+ *   retains today's fresh Pre-Market quote until the opening cross prints.
  */
 export function selectValidatedUsTapeQuote(
   cnbc: CnbcRawQuote,
   usSession: MarketSessionType,
   fallbackIso: string,
-  cgRefPriceUsd?: number | null
+  cgRefPriceUsd?: number | null,
+  now?: Date
 ): UsTapeSelectionResult | null {
+  const fallbackDate = new Date(fallbackIso);
+  const referenceNow =
+    now && !Number.isNaN(now.getTime())
+      ? now
+      : !Number.isNaN(fallbackDate.getTime())
+      ? fallbackDate
+      : new Date();
+  const referenceNowMs = referenceNow.getTime();
+  const nowNy = getNyCalendarParts(referenceNow);
+
   const regLast = parseCleanPrice(cnbc.last);
   const extLast = parseCleanPrice(cnbc.ExtendedMktQuote?.last);
+  const extType = (cnbc.ExtendedMktQuote?.type || '').trim().toUpperCase();
   const isDateOnlyReg =
     typeof cnbc.last_time === 'string' &&
     /^\d{4}-\d{2}-\d{2}$/.test(cnbc.last_time.trim());
   const regTsIso = parseQuoteIsoTimestamp(cnbc.last_time, fallbackIso);
-  const extTsIso = parseQuoteIsoTimestamp(cnbc.ExtendedMktQuote?.last_time, regTsIso);
+  const rawExtTimeStr =
+    typeof cnbc.ExtendedMktQuote?.last_time === 'string'
+      ? cnbc.ExtendedMktQuote.last_time.trim()
+      : '';
+  const isDateOnlyExt = /^\d{4}-\d{2}-\d{2}$/.test(rawExtTimeStr);
+  const rawExtTsIso = parseQuoteIsoTimestamp(
+    cnbc.ExtendedMktQuote?.last_time,
+    regTsIso,
+    { dateOnlyCloseHourEt: extType === 'POST_MKT' ? 20 : 16 }
+  );
   const regTsMs = new Date(regTsIso).getTime();
-  const extTsMs = new Date(extTsIso).getTime();
+  const rawExtTsMs = new Date(rawExtTsIso).getTime();
+  const extTsMs =
+    isDateOnlyExt && Number.isFinite(rawExtTsMs) && rawExtTsMs > referenceNowMs
+      ? referenceNowMs
+      : rawExtTsMs;
+  const extTsIso =
+    extTsMs !== rawExtTsMs ? new Date(extTsMs).toISOString() : rawExtTsIso;
 
   // Guard against corrupt ECN Pre/Post-Market stub prints (e.g. 100x decimal/stub anomalies)
   const extWithinRegCollar =
@@ -96,15 +306,30 @@ export function selectValidatedUsTapeQuote(
     (regLast === null || (extLast / regLast >= 0.5 && extLast / regLast <= 1.5));
   const extWithinRefCollar =
     extLast !== null &&
-    (!cgRefPriceUsd || (extLast / cgRefPriceUsd >= 0.4 && extLast / cgRefPriceUsd <= 2.5));
+    (!cgRefPriceUsd ||
+      (extLast / cgRefPriceUsd >= 0.4 && extLast / cgRefPriceUsd <= 2.5));
 
   const preMarketNewerBeforeOpenCross =
     usSession === 'REGULAR_HOURS' &&
+    extType === 'PRE_MKT' &&
     Boolean(cnbc.ExtendedMktQuote?.last_time) &&
     (isDateOnlyReg || extTsMs > regTsMs + 30_000);
 
+  const extCalendarValid = isValidNyExtendedTimestamp({
+    extType,
+    rawExtTime: cnbc.ExtendedMktQuote?.last_time,
+    extTsIso,
+    extTsMs,
+    regTsMs,
+    usSession,
+    preMarketBeforeOpenCross: preMarketNewerBeforeOpenCross,
+    referenceNowMs,
+    nowNy,
+  });
+
   const useExtended =
     (usSession !== 'REGULAR_HOURS' || preMarketNewerBeforeOpenCross) &&
+    extCalendarValid &&
     extWithinRegCollar &&
     extWithinRefCollar &&
     extTsMs >= regTsMs;
@@ -121,18 +346,50 @@ export function selectValidatedUsTapeQuote(
     return null;
   }
 
-  const sessionLabel: UsTapeSelectionResult['sessionLabel'] = useExtended
-    ? cnbc.ExtendedMktQuote?.type === 'PRE_MKT'
-      ? 'Pre-Mkt'
-      : 'Ext-Hrs'
-    : usSession === 'REGULAR_HOURS' && !isDateOnlyReg
-    ? 'Reg-Live'
-    : 'Reg-Close';
+  const chosenTsIso = useExtended ? extTsIso : regTsIso;
+  const isOvernightClosed =
+    usSession === 'AFTER_HOURS' &&
+    (nowNy.secondsOfDay >= 20 * 3600 + 5 * 60 ||
+      nowNy.secondsOfDay < 4 * 3600);
+  const isWeekendOrOvernightClosed =
+    usSession === 'WEEKEND_CLOSED' || isOvernightClosed;
+
+  let sessionLabel: UsTapeSessionLabel;
+  if (isWeekendOrOvernightClosed) {
+    const chosenNy = getNyCalendarParts(new Date(chosenTsIso));
+    const hasExplicitQuoteTime = Boolean(
+      useExtended ? cnbc.ExtendedMktQuote?.last_time : cnbc.last_time
+    );
+    let tradingDayShort: WeekdayShort;
+    if (
+      !hasExplicitQuoteTime ||
+      (chosenNy.ymd === nowNy.ymd && nowNy.secondsOfDay < 4 * 3600) ||
+      !isNyTradingWeekday(chosenNy.weekday)
+    ) {
+      tradingDayShort =
+        nowNy.secondsOfDay < 4 * 3600 || !isNyTradingWeekday(nowNy.weekday)
+          ? previousTradingWeekday(nowNy.weekday)
+          : (nowNy.weekday as WeekdayShort);
+    } else {
+      tradingDayShort = chosenNy.weekday;
+    }
+    sessionLabel = useExtended
+      ? `${tradingDayShort} Ext-Hrs`
+      : `${tradingDayShort} Close`;
+  } else {
+    sessionLabel = useExtended
+      ? extType === 'PRE_MKT'
+        ? 'Pre-Mkt'
+        : 'Ext-Hrs'
+      : usSession === 'REGULAR_HOURS' && !isDateOnlyReg
+      ? 'Reg-Live'
+      : 'Reg-Close';
+  }
 
   return {
     priceUsd: candidatePrice,
     regularCloseUsd: regLast,
-    quoteTimestampIso: useExtended ? extTsIso : regTsIso,
+    quoteTimestampIso: chosenTsIso,
     sessionLabel,
   };
 }
@@ -230,16 +487,39 @@ async function fetchYahooSingleFallback(
     const timestamps: number[] = result?.timestamp ?? [];
     let latestCandlePrice: number | null = null;
     let latestCandleTs: number | null = null;
+    const regMarketTimeSec =
+      typeof meta.regularMarketTime === 'number' &&
+      Number.isFinite(meta.regularMarketTime)
+        ? meta.regularMarketTime
+        : 0;
     for (let i = closes.length - 1; i >= 0; i--) {
       const c = closes[i];
-      if (typeof c === 'number' && Number.isFinite(c) && c > 0) {
+      const rawTsSec = timestamps[i];
+      if (
+        typeof c === 'number' &&
+        Number.isFinite(c) &&
+        c > 0 &&
+        typeof rawTsSec === 'number' &&
+        Number.isFinite(rawTsSec)
+      ) {
+        if (regMarketTimeSec > 0 && rawTsSec < regMarketTimeSec) {
+          break;
+        }
+        const candleNy = getNyCalendarParts(new Date(rawTsSec * 1000));
+        const inValidUsWindow =
+          isNyTradingWeekday(candleNy.weekday) &&
+          candleNy.secondsOfDay >= 4 * 3600 &&
+          candleNy.secondsOfDay <= 20 * 3600 + 5 * 60;
+        if (!inValidUsWindow) {
+          continue;
+        }
         const withinReg =
           regPrice === null || (c / regPrice >= 0.5 && c / regPrice <= 1.5);
         const withinRef =
           !cgRefPriceUsd || (c / cgRefPriceUsd >= 0.4 && c / cgRefPriceUsd <= 2.5);
         if (withinReg && withinRef) {
           latestCandlePrice = c;
-          latestCandleTs = timestamps[i] ?? null;
+          latestCandleTs = rawTsSec;
           break;
         }
       }
@@ -354,7 +634,13 @@ export async function resolveAllBenchmarks(
     const cnbc = cnbcMap.get(asset.equitySymbol.toUpperCase());
     const cgRef = cgPriceBySymbol.get(asset.symbol);
     const selected = cnbc
-      ? selectValidatedUsTapeQuote(cnbc, usSession, cnbcCachedIso, cgRef?.price)
+      ? selectValidatedUsTapeQuote(
+          cnbc,
+          usSession,
+          cnbcCachedIso,
+          cgRef?.price,
+          now
+        )
       : null;
     if (selected) {
       cnbcSelectionBySymbol.set(asset.symbol, selected);

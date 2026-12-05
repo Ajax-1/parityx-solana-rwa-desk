@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { getAssetBySymbol } from '../assets';
+import { computeParityMetrics } from '../math/parityEngine';
 import { matchPerpVenuesForAsset } from '../math/perpMatcher';
+import { ParityAssetRow } from '../types';
+import { buildDynamicScenarioPresets } from '../../components/ScenarioPresetBar';
 import {
   checkIpRateLimit,
   clearCacheForTests,
@@ -323,5 +326,552 @@ describe('Server Quota Shield Cache & Derivative Isomorphism Matcher', () => {
       }
     );
     expect(revertingVenue).toBe('Whirlpool');
+  });
+
+  it('rejects weekend and overnight NASDAQ disaster-recovery PRE_MKT test quotes and restores MCDx DIVIDEND_SIGN_FLIP', () => {
+    const satEarlyMorning = new Date('2026-12-05T06:35:00.000Z'); // Saturday 01:35 EST
+
+    // 1. MCD Saturday 00:13 EST bogus PRE_MKT ($247.63 vs Friday close $284.64) -> rejected -> 'Fri Close'
+    const mcdWeekend = selectValidatedUsTapeQuote(
+      {
+        symbol: 'MCD',
+        last: '284.64',
+        last_time: '2026-12-04',
+        ExtendedMktQuote: {
+          type: 'PRE_MKT',
+          last: '247.63',
+          last_time: '2026-12-05T00:13:32.147-0500',
+        },
+      },
+      'WEEKEND_CLOSED',
+      satEarlyMorning.toISOString(),
+      281.0,
+      satEarlyMorning
+    );
+    expect(mcdWeekend?.priceUsd).toBe(284.64);
+    expect(mcdWeekend?.regularCloseUsd).toBe(284.64);
+    expect(mcdWeekend?.sessionLabel).toBe('Fri Close');
+
+    // Verify MCDx parity flips from apparent +1.21% raw premium to -1.37% true discount (DIVIDEND_SIGN_FLIP)
+    const mcdParity = computeParityMetrics({
+      rawPoolPriceUsd: 288.09,
+      activeMultiplier: 1.02613586,
+      benchmarkPriceUsd: mcdWeekend!.priceUsd,
+    });
+    expect(mcdParity.uncalibratedSpreadPct).toBeGreaterThan(1.2);
+    expect(mcdParity.trueSpreadPct).toBeLessThan(-1.3);
+    expect(mcdParity.anomalyType).toBe('DIVIDEND_SIGN_FLIP');
+
+    // 2. TSLA Saturday 01:46 EST bogus PRE_MKT ($330.33 vs Friday close $410.65) -> rejected -> 'Fri Close'
+    const tslaWeekend = selectValidatedUsTapeQuote(
+      {
+        symbol: 'TSLA',
+        last: '410.65',
+        last_time: '2026-12-04',
+        ExtendedMktQuote: {
+          type: 'PRE_MKT',
+          last: '330.33',
+          last_time: '2026-12-05T01:46:10.000-0500',
+        },
+      },
+      'WEEKEND_CLOSED',
+      satEarlyMorning.toISOString(),
+      409.3,
+      satEarlyMorning
+    );
+    expect(tslaWeekend?.priceUsd).toBe(410.65);
+    expect(tslaWeekend?.sessionLabel).toBe('Fri Close');
+
+    // 3. SPY valid Friday POST_MKT date-only roll ('2026-12-04') over the weekend -> retained -> 'Fri Ext-Hrs'
+    const spyWeekendPost = selectValidatedUsTapeQuote(
+      {
+        symbol: 'SPY',
+        last: '728.08',
+        last_time: '2026-12-04',
+        ExtendedMktQuote: {
+          type: 'POST_MKT',
+          last: '723.30',
+          last_time: '2026-12-04',
+        },
+      },
+      'WEEKEND_CLOSED',
+      satEarlyMorning.toISOString(),
+      724.2,
+      satEarlyMorning
+    );
+    expect(spyWeekendPost?.priceUsd).toBe(723.3);
+    expect(spyWeekendPost?.sessionLabel).toBe('Fri Ext-Hrs');
+
+    // 4. Holiday Friday case (Thursday close '2026-12-03' viewed on Saturday) -> 'Thu Close'
+    const holidayThuClose = selectValidatedUsTapeQuote(
+      {
+        symbol: 'MCD',
+        last: '283.10',
+        last_time: '2026-12-03',
+        ExtendedMktQuote: {
+          type: 'PRE_MKT',
+          last: '250.00',
+          last_time: '2026-12-05T00:20:00.000-0500',
+        },
+      },
+      'WEEKEND_CLOSED',
+      satEarlyMorning.toISOString(),
+      283.0,
+      satEarlyMorning
+    );
+    expect(holidayThuClose?.priceUsd).toBe(283.1);
+    expect(holidayThuClose?.sessionLabel).toBe('Thu Close');
+
+    // 5. Weekday overnight (Tuesday 01:20 EST, AFTER_HOURS): rejects 01:15 EST PRE_MKT test & 22:30 EST POST_MKT test -> 'Mon Close'
+    const tueOvernight = new Date('2026-12-08T06:20:00.000Z'); // Tuesday 01:20 EST
+    const overnightPreRejected = selectValidatedUsTapeQuote(
+      {
+        symbol: 'AAPL',
+        last: '345.87',
+        last_time: '2026-12-07',
+        ExtendedMktQuote: {
+          type: 'PRE_MKT',
+          last: '310.00',
+          last_time: '2026-12-08T01:15:00.000-0500',
+        },
+      },
+      'AFTER_HOURS',
+      tueOvernight.toISOString(),
+      346.0,
+      tueOvernight
+    );
+    expect(overnightPreRejected?.priceUsd).toBe(345.87);
+    expect(overnightPreRejected?.sessionLabel).toBe('Mon Close');
+
+    const validMonPostOvernight = selectValidatedUsTapeQuote(
+      {
+        symbol: 'AAPL',
+        last: '345.87',
+        last_time: '2026-12-07',
+        ExtendedMktQuote: {
+          type: 'POST_MKT',
+          last: '346.50',
+          last_time: '2026-12-07T19:58:30.000-0500',
+        },
+      },
+      'AFTER_HOURS',
+      tueOvernight.toISOString(),
+      346.0,
+      tueOvernight
+    );
+    expect(validMonPostOvernight?.priceUsd).toBe(346.5);
+    expect(validMonPostOvernight?.sessionLabel).toBe('Mon Ext-Hrs');
+
+    // Boundary check: 20:06 EST POST_MKT is rejected (>20:05 ET cutoff)
+    const latePostRejected = selectValidatedUsTapeQuote(
+      {
+        symbol: 'AAPL',
+        last: '345.87',
+        last_time: '2026-12-07',
+        ExtendedMktQuote: {
+          type: 'POST_MKT',
+          last: '339.00',
+          last_time: '2026-12-07T20:06:10.000-0500',
+        },
+      },
+      'AFTER_HOURS',
+      tueOvernight.toISOString(),
+      346.0,
+      tueOvernight
+    );
+    expect(latePostRejected?.priceUsd).toBe(345.87);
+    expect(latePostRejected?.sessionLabel).toBe('Mon Close');
+
+    // 6. Date-only POST_MKT ('2026-12-04' = 20:00 EST) must NOT be falsely rejected when regular close has a 16:00:02 EST cross timestamp
+    const closingCrossVsDateRollPost = selectValidatedUsTapeQuote(
+      {
+        symbol: 'NVDA',
+        last: '138.81',
+        last_time: '2026-12-04T16:00:02.000-0500',
+        ExtendedMktQuote: {
+          type: 'POST_MKT',
+          last: '133.62',
+          last_time: '2026-12-04',
+        },
+      },
+      'WEEKEND_CLOSED',
+      satEarlyMorning.toISOString(),
+      134.0,
+      satEarlyMorning
+    );
+    expect(closingCrossVsDateRollPost?.priceUsd).toBe(133.62);
+    expect(closingCrossVsDateRollPost?.sessionLabel).toBe('Fri Ext-Hrs');
+    expect(closingCrossVsDateRollPost?.quoteTimestampIso).toBe(
+      '2026-12-05T01:00:00.000Z'
+    );
+
+    // 7. Monday 01:30 EST overnight with missing last_time fallback must resolve to 'Fri Close' (never 'Mon Close' before Monday opens)
+    const monOvernight = new Date('2026-12-07T06:30:00.000Z'); // Monday 01:30 EST
+    const monFallbackClose = selectValidatedUsTapeQuote(
+      {
+        symbol: 'MCD',
+        last: '284.64',
+      },
+      'AFTER_HOURS',
+      monOvernight.toISOString(),
+      284.5,
+      monOvernight
+    );
+    expect(monFallbackClose?.priceUsd).toBe(284.64);
+    expect(monFallbackClose?.sessionLabel).toBe('Fri Close');
+
+    // 8. Monday 03:59 EST -> 04:01 EST transition & US DST spring/fall boundaries
+    const mon0359 = new Date('2026-12-07T08:59:30.000Z'); // Monday 03:59:30 EST (AFTER_HOURS)
+    const mon0401 = new Date('2026-12-07T09:01:10.000Z'); // Monday 04:01:10 EST (PRE_MARKET)
+    const friPostBeforeMonOpen = selectValidatedUsTapeQuote(
+      {
+        symbol: 'SPY',
+        last: '728.08',
+        last_time: '2026-12-04',
+        ExtendedMktQuote: {
+          type: 'POST_MKT',
+          last: '723.30',
+          last_time: '2026-12-04',
+        },
+      },
+      'AFTER_HOURS',
+      mon0359.toISOString(),
+      724.0,
+      mon0359
+    );
+    expect(friPostBeforeMonOpen?.priceUsd).toBe(723.3);
+    expect(friPostBeforeMonOpen?.sessionLabel).toBe('Fri Ext-Hrs');
+
+    const firstMonPreMkt = selectValidatedUsTapeQuote(
+      {
+        symbol: 'SPY',
+        last: '728.08',
+        last_time: '2026-12-04',
+        ExtendedMktQuote: {
+          type: 'PRE_MKT',
+          last: '725.10',
+          last_time: '2026-12-07T04:00:12.000-0500',
+        },
+      },
+      'PRE_MARKET',
+      mon0401.toISOString(),
+      725.0,
+      mon0401
+    );
+    expect(firstMonPreMkt?.priceUsd).toBe(725.1);
+    expect(firstMonPreMkt?.sessionLabel).toBe('Pre-Mkt');
+
+    // Delayed NYSE opening cross at 09:30:05 EDT on Monday after US Spring DST (2026-03-09, EDT = UTC-4)
+    const dstMonOpen = new Date('2026-03-09T13:30:05.000Z'); // 09:30:05 EDT
+    const delayedOpenEcnPre = selectValidatedUsTapeQuote(
+      {
+        symbol: 'MCD',
+        last: '280.00',
+        last_time: '2026-03-06',
+        ExtendedMktQuote: {
+          type: 'PRE_MKT',
+          last: '282.40',
+          last_time: '2026-03-09T09:30:03.000-0400',
+        },
+      },
+      'REGULAR_HOURS',
+      dstMonOpen.toISOString(),
+      282.0,
+      dstMonOpen
+    );
+    expect(delayedOpenEcnPre?.priceUsd).toBe(282.4);
+    expect(delayedOpenEcnPre?.sessionLabel).toBe('Pre-Mkt');
+
+    // US Fall DST transition weekend (Sunday 2026-11-01, EST resumes): Friday EDT POST_MKT ('2026-10-30') = 2026-10-31T00:00:00.000Z
+    const fallDstSun = new Date('2026-11-01T15:00:00.000Z');
+    const fallDstWeekend = selectValidatedUsTapeQuote(
+      {
+        symbol: 'SPY',
+        last: '700.00',
+        last_time: '2026-10-30',
+        ExtendedMktQuote: {
+          type: 'POST_MKT',
+          last: '701.25',
+          last_time: '2026-10-30',
+        },
+      },
+      'WEEKEND_CLOSED',
+      fallDstSun.toISOString(),
+      701.0,
+      fallDstSun
+    );
+    expect(fallDstWeekend?.priceUsd).toBe(701.25);
+    expect(fallDstWeekend?.sessionLabel).toBe('Fri Ext-Hrs');
+    expect(fallDstWeekend?.quoteTimestampIso).toBe('2026-10-31T00:00:00.000Z');
+  });
+
+  it('skips storing degraded partial responses when shouldCache predicate returns false', async () => {
+    let calls = 0;
+    const r1 = await fetchWithCache(
+      'test:partial-depth',
+      45_000,
+      async () => {
+        calls += 1;
+        return { rungs: calls === 1 ? 4 : 6 };
+      },
+      60_000,
+      (val) => val.rungs === 6
+    );
+    expect(r1.data.rungs).toBe(4);
+    expect(r1.fromCache).toBe(false);
+
+    const r2 = await fetchWithCache(
+      'test:partial-depth',
+      45_000,
+      async () => {
+        calls += 1;
+        return { rungs: 6 };
+      },
+      60_000,
+      (val) => val.rungs === 6
+    );
+    expect(r2.data.rungs).toBe(6);
+    expect(calls).toBe(2);
+
+    const r3 = await fetchWithCache(
+      'test:partial-depth',
+      45_000,
+      async () => {
+        calls += 1;
+        return { rungs: 6 };
+      },
+      60_000,
+      (val) => val.rungs === 6
+    );
+    expect(r3.fromCache).toBe(true);
+    expect(calls).toBe(2);
+  });
+
+  it('dynamically adapts Scenario Presets #2, #3, and #4 without hardcoded stale prices or negative-edge AAPLx lock-in', () => {
+    const makeMockRow = (
+      symbol: string,
+      overrides: Partial<ParityAssetRow>
+    ): ParityAssetRow => {
+      const asset = getAssetBySymbol(symbol)!;
+      return {
+        asset,
+        token2022: {
+          mint: asset.solanaMint,
+          decimals: 8,
+          rawMultiplier: 1,
+          newMultiplier: 1,
+          newMultiplierEffectiveTimestamp: 0,
+          activeMultiplier: 1,
+          pendingSchedule: null,
+          isPaused: false,
+          hasPermanentDelegate: true,
+          permanentDelegateAddress: 'Delegate111',
+          hasTransferHook: false,
+          rpcEndpointUsed: 'https://solana-rpc.publicnode.com',
+          fetchedAtIso: '2026-12-05T06:35:00.000Z',
+        },
+        rawPoolPriceUsd: 100,
+        calibratedDexPriceUsd: 100,
+        cgMarketPriceUsd: 100,
+        poolVolume24hUsd: 1_500_000,
+        poolReserveUsd: 1_800_000,
+        topPoolAddress: 'Pool111',
+        benchmark: {
+          priceUsd: 100,
+          regularCloseUsd: 100,
+          sourceName: 'US Tape',
+          tier: 'TIER_1_CNBC_EXTENDED',
+          session: 'WEEKEND_CLOSED',
+          quoteTimestampIso: '2026-12-04T21:00:00.000Z',
+          ageSeconds: 3600,
+          isFallback: false,
+          fallbackReason: null,
+          bidAskSpreadPct: 0.04,
+        },
+        uncalibratedSpreadPct: 0,
+        trueSpreadPct: 0,
+        trueSpreadBps: 0,
+        illusionDeltaBps: 0,
+        anomalyType: 'NONE',
+        bestPerp: null,
+        allPerps: [],
+        blockedTraps: [],
+        ...overrides,
+      };
+    };
+
+    const mcdSignFlipRow = makeMockRow('MCDx', {
+      token2022: {
+        ...makeMockRow('MCDx', {}).token2022,
+        activeMultiplier: 1.02613586,
+      },
+      rawPoolPriceUsd: 288.09,
+      calibratedDexPriceUsd: 280.75,
+      uncalibratedSpreadPct: 1.21,
+      trueSpreadPct: -1.37,
+      anomalyType: 'DIVIDEND_SIGN_FLIP',
+    });
+
+    const antRow = makeMockRow('ANTx', {
+      poolReserveUsd: 44_000,
+      blockedTraps: [
+        {
+          venue: 'Hyperliquid',
+          symbol: 'IO:ANTH-USD',
+          lastPriceUsd: 2248.4,
+          rwaId: 'anthropic-pre-ipo',
+          openInterestUsd: 24_000_000,
+          reason: 'NON_ISOMORPHIC_SHARE_CLASS',
+          detail: 'Share-class mismatch',
+        },
+      ],
+    });
+
+    const aaplFlatRow = makeMockRow('AAPLx', {
+      calibratedDexPriceUsd: 346.1,
+      cgMarketPriceUsd: 346.2,
+      poolReserveUsd: 440_000,
+      poolVolume24hUsd: 350_000,
+      allPerps: [
+        {
+          contractKey: 'Hyperliquid:XYZ:AAPL-USD',
+          venue: 'Hyperliquid',
+          symbol: 'XYZ:AAPL-USD',
+          lastPriceUsd: 345.87,
+          indexPriceUsd: 345.87,
+          basisPct: -0.066,
+          bidAskSpreadBps: 1.2,
+          fundingRateIntervalPct: 0.001,
+          fundingIntervalsPerDay: 24,
+          annualizedFundingPct: 8.76,
+          openInterestUsd: 50_000_000,
+          rwaId: 'apple',
+          isLiquidEnough: true,
+          takerFeeBps: 4.5,
+        },
+      ],
+    });
+    aaplFlatRow.bestPerp = aaplFlatRow.allPerps[0];
+
+    const spcxRichCarryRow = makeMockRow('SPCXx', {
+      calibratedDexPriceUsd: 129.73,
+      cgMarketPriceUsd: 131.35,
+      poolReserveUsd: 1_880_000,
+      poolVolume24hUsd: 1_840_000,
+      allPerps: [
+        {
+          contractKey: 'Hyperliquid:XYZ:SPCX-USD',
+          venue: 'Hyperliquid',
+          symbol: 'XYZ:SPCX-USD',
+          lastPriceUsd: 131.25,
+          indexPriceUsd: 131.2,
+          basisPct: 1.17,
+          bidAskSpreadBps: 0.8,
+          fundingRateIntervalPct: 0.003,
+          fundingIntervalsPerDay: 24,
+          annualizedFundingPct: 26.28,
+          openInterestUsd: 58_000_000,
+          rwaId: 'spacex',
+          isLiquidEnough: true,
+          takerFeeBps: 4.5,
+        },
+        {
+          contractKey: 'Backpack Futures:SPCX.US_USDC_PERP',
+          venue: 'Backpack Futures',
+          symbol: 'SPCX.US_USDC_PERP',
+          lastPriceUsd: 131.69,
+          indexPriceUsd: 131.4,
+          basisPct: 1.51,
+          bidAskSpreadBps: 0.8,
+          fundingRateIntervalPct: 0.012,
+          fundingIntervalsPerDay: 24,
+          annualizedFundingPct: 105.12,
+          openInterestUsd: 1_580_000,
+          rwaId: 'spacex',
+          isLiquidEnough: true,
+          takerFeeBps: 5.0,
+        },
+      ],
+    });
+    spcxRichCarryRow.bestPerp = spcxRichCarryRow.allPerps[0];
+
+    const presetsWithSignFlip = buildDynamicScenarioPresets([
+      mcdSignFlipRow,
+      antRow,
+      aaplFlatRow,
+      spcxRichCarryRow,
+    ]);
+
+    // Preset #2 binds MCDx Sign-Flip
+    expect(presetsWithSignFlip[1].symbol).toBe('MCDx');
+    expect(presetsWithSignFlip[1].title).toBe('Dividend Sign-Flip Audit');
+    expect(presetsWithSignFlip[1].subtitle).toContain('1.0261x');
+
+    // Preset #3 dynamically reflects $2,248 IO:ANTH trap price (never hardcoded $2,050)
+    expect(presetsWithSignFlip[2].subtitle).toContain('$2,248 IO:ANTH');
+    expect(presetsWithSignFlip[2].subtitle).not.toContain('2,050');
+
+    // Preset #4 picks SPCXx + Backpack SPCX.US_USDC_PERP with 10m cooldown (not negative-edge AAPLx)
+    expect(presetsWithSignFlip[3].symbol).toBe('SPCXx');
+    expect(presetsWithSignFlip[3].preferredPerpKey).toBe(
+      'Backpack Futures:SPCX.US_USDC_PERP'
+    );
+    expect(presetsWithSignFlip[3].cooldownMinutes).toBe(10);
+    expect(presetsWithSignFlip[3].notionalUsd).toBe(25_000);
+
+    // Fallback check when NO row triggers DIVIDEND_SIGN_FLIP -> honest 'Dividend Accrual Calibration'
+    const mcdDriftOnly = {
+      ...mcdSignFlipRow,
+      uncalibratedSpreadPct: 2.1,
+      trueSpreadPct: 0.8,
+      anomalyType: 'DIVIDEND_DRIFT' as const,
+    };
+    const presetsNoFlip = buildDynamicScenarioPresets([
+      mcdDriftOnly,
+      antRow,
+      aaplFlatRow,
+    ]);
+    expect(presetsNoFlip[1].symbol).toBe('MCDx');
+    expect(presetsNoFlip[1].title).toBe('Dividend Accrual Calibration');
+    expect(presetsNoFlip[1].subtitle).not.toContain('flips apparent');
+
+    // Reverse Cash-and-Carry SELL fallback when all BUY perps have negative basis + negative funding
+    const backwardatedCrcl = makeMockRow('CRCLx', {
+      calibratedDexPriceUsd: 44.5,
+      cgMarketPriceUsd: 44.45,
+      poolReserveUsd: 2_200_000,
+      poolVolume24hUsd: 5_000_000,
+      allPerps: [
+        {
+          contractKey: 'Hyperliquid:XYZ:CRCL-USD',
+          venue: 'Hyperliquid',
+          symbol: 'XYZ:CRCL-USD',
+          lastPriceUsd: 43.9,
+          indexPriceUsd: 44.4,
+          basisPct: -1.35,
+          bidAskSpreadBps: 1.5,
+          fundingRateIntervalPct: -0.005,
+          fundingIntervalsPerDay: 24,
+          annualizedFundingPct: -43.8,
+          openInterestUsd: 22_000_000,
+          rwaId: 'circle-internet-group',
+          isLiquidEnough: true,
+          takerFeeBps: 4.5,
+        },
+      ],
+    });
+    backwardatedCrcl.bestPerp = backwardatedCrcl.allPerps[0];
+
+    const presetsBackwardated = buildDynamicScenarioPresets([
+      mcdDriftOnly,
+      antRow,
+      aaplFlatRow,
+      backwardatedCrcl,
+    ]);
+    expect(presetsBackwardated[3].symbol).toBe('CRCLx');
+    expect(presetsBackwardated[3].side).toBe('SELL');
+    expect(presetsBackwardated[3].preferredPerpKey).toBe(
+      'Hyperliquid:XYZ:CRCL-USD'
+    );
   });
 });

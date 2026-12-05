@@ -21,11 +21,19 @@ import { DepthAndChartPanel } from './DepthAndChartPanel';
 import { ExecutionAndLedgerPanel } from './ExecutionAndLedgerPanel';
 import { ParityRadarTable } from './ParityRadarTable';
 import { QuantSizerPanel } from './QuantSizerPanel';
-import { ScenarioPreset, ScenarioPresetBar } from './ScenarioPresetBar';
+import {
+  buildDynamicScenarioPresets,
+  ScenarioPreset,
+  ScenarioPresetBar,
+} from './ScenarioPresetBar';
 import { TopTelemetryBar } from './TopTelemetryBar';
 import { WalletInspectorDrawer } from './WalletInspectorDrawer';
 
 const PAPER_LEDGER_STORAGE_KEY = 'parityx_paper_ledger_v1';
+const CLIENT_DEPTH_TTL_MS = 45_000;
+const STANDARD_DEPTH_NOTIONALS = new Set([
+  100, 1_000, 5_000, 10_000, 25_000, 50_000,
+]);
 
 export function ParityDeskApp() {
   const { publicKey } = useWallet();
@@ -49,7 +57,7 @@ export function ParityDeskApp() {
   const [selectedTranches, setSelectedTranches] = useState<number>(1);
   const [overrideRiskBlocks, setOverrideRiskBlocks] = useState<boolean>(false);
 
-  // Depth & Hourly Chart state
+  // Depth & Hourly Chart state + 45s client cache & in-flight coalescing
   const [depth, setDepth] = useState<DepthApiResponse | null>(null);
   const [depthRefreshNonce, setDepthRefreshNonce] = useState<number>(0);
   const [depthFetchStatus, setDepthFetchStatus] = useState<{
@@ -61,6 +69,119 @@ export function ParityDeskApp() {
     phase: 'loading',
     error: null,
   });
+  const depthCacheRef = useRef<
+    Map<string, { data: DepthApiResponse; expiresAtMs: number }>
+  >(new Map());
+  const depthInflightRef = useRef<Map<string, Promise<DepthApiResponse>>>(
+    new Map()
+  );
+
+  const getCachedDepth = useCallback(
+    (
+      sym: string,
+      side: 'BUY' | 'SELL',
+      notional: number
+    ): DepthApiResponse | null => {
+      const now = Date.now();
+      const exact = depthCacheRef.current.get(`${sym}:${side}:${notional}`);
+      if (exact && now < exact.expiresAtMs) {
+        return exact.data;
+      }
+      if (STANDARD_DEPTH_NOTIONALS.has(notional)) {
+        const std = depthCacheRef.current.get(`${sym}:${side}:std`);
+        if (std && now < std.expiresAtMs) {
+          return {
+            ...std.data,
+            customQuote:
+              std.data.ladder.find((r) => r.notionalUsd === notional) ?? null,
+          };
+        }
+      }
+      return null;
+    },
+    []
+  );
+
+  const storeCachedDepth = useCallback(
+    (data: DepthApiResponse, requestedNotional: number) => {
+      const hasFullStandardLadder =
+        data.ladder.length >= STANDARD_DEPTH_NOTIONALS.size;
+      const ttlMs = hasFullStandardLadder ? CLIENT_DEPTH_TTL_MS : 5_000;
+      const expiresAtMs = Date.now() + ttlMs;
+      depthCacheRef.current.set(
+        `${data.symbol}:${data.side}:${requestedNotional}`,
+        { data, expiresAtMs }
+      );
+      if (hasFullStandardLadder) {
+        depthCacheRef.current.set(`${data.symbol}:${data.side}:std`, {
+          data,
+          expiresAtMs,
+        });
+      }
+    },
+    []
+  );
+
+  const fetchDepthShared = useCallback(
+    async (
+      sym: string,
+      side: 'BUY' | 'SELL',
+      notional: number,
+      lowPriority: boolean = false
+    ): Promise<DepthApiResponse> => {
+      const cached = getCachedDepth(sym, side, notional);
+      if (cached) return cached;
+
+      const isStd = STANDARD_DEPTH_NOTIONALS.has(notional);
+      const inflightKey = isStd
+        ? `${sym}:${side}:std`
+        : `${sym}:${side}:${notional}`;
+      const existing = depthInflightRef.current.get(inflightKey);
+      if (existing) {
+        const base = await existing;
+        return isStd
+          ? {
+              ...base,
+              customQuote:
+                base.ladder.find((r) => r.notionalUsd === notional) ?? null,
+            }
+          : base;
+      }
+
+      const reqPromise = (async (): Promise<DepthApiResponse> => {
+        const init: RequestInit & { priority?: 'low' | 'high' | 'auto' } =
+          lowPriority ? { priority: 'low' } : {};
+        const res = await fetch(
+          `/api/depth?symbol=${encodeURIComponent(
+            sym
+          )}&side=${side}&notional=${notional}`,
+          init
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || `Depth HTTP ${res.status}`);
+        }
+        const typed = data as DepthApiResponse;
+        storeCachedDepth(typed, notional);
+        return typed;
+      })();
+
+      depthInflightRef.current.set(inflightKey, reqPromise);
+      try {
+        const base = await reqPromise;
+        return isStd
+          ? {
+              ...base,
+              customQuote:
+                base.ladder.find((r) => r.notionalUsd === notional) ?? null,
+            }
+          : base;
+      } finally {
+        depthInflightRef.current.delete(inflightKey);
+      }
+    },
+    [getCachedDepth, storeCachedDepth]
+  );
 
   // Mainnet BPF Simulation state
   const [simReceipt, setSimReceipt] =
@@ -166,11 +287,17 @@ export function ParityDeskApp() {
   }, []);
 
   const handleManualRefresh = useCallback(() => {
+    depthCacheRef.current.clear();
     fetchRadar();
     setDepthRefreshNonce((n) => n + 1);
   }, [fetchRadar]);
 
   const rows: ParityAssetRow[] = useMemo(() => radar?.rows ?? [], [radar]);
+
+  const scenarioPresets: ScenarioPreset[] = useMemo(
+    () => buildDynamicScenarioPresets(rows),
+    [rows]
+  );
 
   const selectedRow: ParityAssetRow | null = useMemo(() => {
     return (
@@ -184,6 +311,21 @@ export function ParityDeskApp() {
   useEffect(() => {
     let cancelled = false;
     const reqKey = `${targetSymbol}:${orderSide}:${debouncedNotional}:${depthRefreshNonce}`;
+    const cachedHit = getCachedDepth(
+      targetSymbol,
+      orderSide,
+      debouncedNotional
+    );
+    if (cachedHit) {
+      setDepth(cachedHit);
+      setDepthFetchStatus({
+        key: reqKey,
+        phase: 'loaded',
+        error: null,
+      });
+      return;
+    }
+
     setDepthFetchStatus({
       key: reqKey,
       phase: 'loading',
@@ -192,17 +334,14 @@ export function ParityDeskApp() {
 
     (async () => {
       try {
-        const res = await fetch(
-          `/api/depth?symbol=${encodeURIComponent(
-            targetSymbol
-          )}&side=${orderSide}&notional=${debouncedNotional}`
+        const data = await fetchDepthShared(
+          targetSymbol,
+          orderSide,
+          debouncedNotional,
+          false
         );
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || `Depth HTTP ${res.status}`);
-        }
         if (!cancelled) {
-          setDepth(data as DepthApiResponse);
+          setDepth(data);
           setDepthFetchStatus({
             key: reqKey,
             phase: 'loaded',
@@ -226,7 +365,62 @@ export function ParityDeskApp() {
     return () => {
       cancelled = true;
     };
-  }, [targetSymbol, orderSide, debouncedNotional, depthRefreshNonce]);
+  }, [
+    targetSymbol,
+    orderSide,
+    debouncedNotional,
+    depthRefreshNonce,
+    getCachedDepth,
+    fetchDepthShared,
+  ]);
+
+  // Low-priority silent background warmup for the 4 dynamic presets after initial /api/radar + foreground depth settle
+  useEffect(() => {
+    if (radarLoading || rows.length === 0) return;
+    let cancelled = false;
+
+    const timer = setTimeout(() => {
+      (async () => {
+        // Yield until any active foreground depth fetch finishes so visible symbol never competes for Jupiter quota
+        const activeForeground = Array.from(depthInflightRef.current.values());
+        if (activeForeground.length > 0) {
+          await Promise.allSettled(activeForeground);
+        }
+        for (const preset of scenarioPresets) {
+          if (cancelled) break;
+          const presetSide = preset.side ?? 'BUY';
+          if (getCachedDepth(preset.symbol, presetSide, preset.notionalUsd)) {
+            continue;
+          }
+          try {
+            await fetchDepthShared(
+              preset.symbol,
+              presetSide,
+              preset.notionalUsd,
+              true
+            );
+          } catch {
+            // Silent background warmup — ignore transient errors
+          }
+          if (!cancelled) {
+            await new Promise((r) => setTimeout(r, 380));
+          }
+        }
+      })();
+    }, 320);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    radarLoading,
+    rows.length,
+    scenarioPresets,
+    depthRefreshNonce,
+    getCachedDepth,
+    fetchDepthShared,
+  ]);
 
   // Strict symbol + side match prevents cross-symbol ladder/chart/volatility contamination during async fetches
   const activeDepth: DepthApiResponse | null = useMemo(() => {
@@ -294,6 +488,15 @@ export function ParityDeskApp() {
       setOrderSide('BUY');
       setSelectedTranches(1);
       setOverrideRiskBlocks(false);
+      const cachedHit = getCachedDepth(sym, 'BUY', debouncedNotional);
+      if (cachedHit) {
+        setDepth(cachedHit);
+        setDepthFetchStatus({
+          key: `${sym}:BUY:${debouncedNotional}:${depthRefreshNonce}`,
+          phase: 'loaded',
+          error: null,
+        });
+      }
       const targetRow = rows.find((r) => r.asset.symbol === sym);
       if (targetRow) {
         const targetLiquidPerps = targetRow.allPerps.filter(
@@ -308,17 +511,38 @@ export function ParityDeskApp() {
         setPreferredPerpKey('');
       }
     },
-    [rows, invalidateActiveSimulation]
+    [
+      rows,
+      invalidateActiveSimulation,
+      getCachedDepth,
+      debouncedNotional,
+      depthRefreshNonce,
+    ]
   );
 
   const handleSelectPreset = useCallback(
     (preset: ScenarioPreset) => {
+      const presetSide = preset.side ?? 'BUY';
       invalidateActiveSimulation();
       setSelectedSymbol(preset.symbol);
-      setOrderSide('BUY');
+      setOrderSide(presetSide);
       setNotionalUsd(preset.notionalUsd);
       setDebouncedNotional(preset.notionalUsd);
+      setHorizonDays(7);
       setCooldownMinutes(preset.cooldownMinutes);
+      const cachedHit = getCachedDepth(
+        preset.symbol,
+        presetSide,
+        preset.notionalUsd
+      );
+      if (cachedHit) {
+        setDepth(cachedHit);
+        setDepthFetchStatus({
+          key: `${preset.symbol}:${presetSide}:${preset.notionalUsd}:${depthRefreshNonce}`,
+          phase: 'loaded',
+          error: null,
+        });
+      }
       const targetRow = rows.find((r) => r.asset.symbol === preset.symbol);
       const hasLiquidPerp = targetRow
         ? targetRow.allPerps.some((p) => p.isLiquidEnough)
@@ -328,11 +552,13 @@ export function ParityDeskApp() {
           ? 'SPOT_PARITY_CONVERGENCE'
           : preset.hedgeMode
       );
-      setPreferredPerpKey(targetRow?.bestPerp?.contractKey || '');
+      setPreferredPerpKey(
+        preset.preferredPerpKey || targetRow?.bestPerp?.contractKey || ''
+      );
       setSelectedTranches(1);
       setOverrideRiskBlocks(false);
     },
-    [rows, invalidateActiveSimulation]
+    [rows, invalidateActiveSimulation, getCachedDepth, depthRefreshNonce]
   );
 
   const gasPerTxUsd = radar?.network.estimatedTxFeeUsd ?? 0.0025;
@@ -597,8 +823,12 @@ export function ParityDeskApp() {
 
       <ScenarioPresetBar
         rows={rows}
+        presets={scenarioPresets}
         activeSymbol={selectedSymbol}
         activeNotional={notionalUsd}
+        activeOrderSide={orderSide}
+        activeHedgeMode={effectiveHedgeMode}
+        activePerpKey={selectedPerp?.contractKey}
         onSelectPreset={handleSelectPreset}
       />
 
@@ -624,11 +854,24 @@ export function ParityDeskApp() {
           depth={activeDepth}
           depthLoading={effectiveDepthLoading}
           depthError={activeDepthError}
-          onRetryDepth={() => setDepthRefreshNonce((n) => n + 1)}
+          onRetryDepth={() => {
+            depthCacheRef.current.clear();
+            setDepthRefreshNonce((n) => n + 1);
+          }}
           activeNotionalUsd={notionalUsd}
           onSelectNotional={(sz) => {
             invalidateActiveSimulation();
             setNotionalUsd(sz);
+            setDebouncedNotional(sz);
+            const cachedHit = getCachedDepth(targetSymbol, orderSide, sz);
+            if (cachedHit) {
+              setDepth(cachedHit);
+              setDepthFetchStatus({
+                key: `${targetSymbol}:${orderSide}:${sz}:${depthRefreshNonce}`,
+                phase: 'loaded',
+                error: null,
+              });
+            }
           }}
         />
 
@@ -639,12 +882,35 @@ export function ParityDeskApp() {
           onChangeOrderSide={(side) => {
             invalidateActiveSimulation();
             setOrderSide(side);
+            const cachedHit = getCachedDepth(
+              targetSymbol,
+              side,
+              debouncedNotional
+            );
+            if (cachedHit) {
+              setDepth(cachedHit);
+              setDepthFetchStatus({
+                key: `${targetSymbol}:${side}:${debouncedNotional}:${depthRefreshNonce}`,
+                phase: 'loaded',
+                error: null,
+              });
+            }
           }}
           notionalUsd={notionalUsd}
           onChangeNotional={(val) => {
             const clamped = Math.max(50, Math.min(250_000, Math.round(val)));
             invalidateActiveSimulation();
             setNotionalUsd(clamped);
+            const cachedHit = getCachedDepth(targetSymbol, orderSide, clamped);
+            if (cachedHit) {
+              setDebouncedNotional(clamped);
+              setDepth(cachedHit);
+              setDepthFetchStatus({
+                key: `${targetSymbol}:${orderSide}:${clamped}:${depthRefreshNonce}`,
+                phase: 'loaded',
+                error: null,
+              });
+            }
           }}
           hedgeMode={effectiveHedgeMode}
           onChangeHedgeMode={(mode) => {

@@ -46,7 +46,7 @@ export const XSTOCK_ASSETS: XStockAssetConfig[] = [
     equitySymbol: null,
     category: 'Pre-IPO Unicorn',
     trapRwaIds: ['anthropic-pre-ipo'],
-    venueNote: 'Pre-IPO Institutional RWA Composite (Blocks $2,050 IO:ANTH Share-Class Trap)',
+    venueNote: 'Pre-IPO Institutional RWA Composite (Blocks IO:ANTH Share-Class Trap)',
   },
   {
     symbol: 'SPCXx',

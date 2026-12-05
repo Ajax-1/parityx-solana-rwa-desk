@@ -295,15 +295,21 @@ export async function fetchJupiterQuote(params: {
   amountRaw: string;
   slippageBps?: number;
   excludeDexes?: string[];
+  timeoutMs?: number;
+  maxAttempts?: number;
+  ttlMs?: number;
 }): Promise<JupiterRawQuoteResponse> {
   const slippage = params.slippageBps ?? 150;
+  const timeoutMs = params.timeoutMs ?? 5_000;
+  const maxAttempts = Math.max(1, Math.min(3, params.maxAttempts ?? 3));
+  const ttlMs = params.ttlMs ?? 45_000;
   const excl =
     params.excludeDexes && params.excludeDexes.length > 0
       ? [...new Set(params.excludeDexes)].sort().join(',')
       : '';
   const cacheKey = `jup:quote:${params.inputMint}:${params.outputMint}:${params.amountRaw}:${slippage}:${excl}`;
 
-  const res = await fetchWithCache(cacheKey, 25_000, async () => {
+  const res = await fetchWithCache(cacheKey, ttlMs, async () => {
     const exclParam = excl ? `&excludeDexes=${encodeURIComponent(excl)}` : '';
     const url = `https://lite-api.jup.ag/swap/v1/quote?inputMint=${encodeURIComponent(
       params.inputMint
@@ -312,13 +318,16 @@ export async function fetchJupiterQuote(params: {
     )}&slippageBps=${slippage}${exclParam}`;
 
     let lastErr: Error | null = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    let lastWasRateLimited = false;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (attempt > 0) {
-        const delayMs = 550 * attempt + Math.floor(Math.random() * 250);
+        const baseDelay = lastWasRateLimited ? 560 : 260;
+        const delayMs = baseDelay * attempt + Math.floor(Math.random() * 180);
         await new Promise((r) => setTimeout(r, delayMs));
       }
+      lastWasRateLimited = false;
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 6500);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const resp = await fetch(url, {
           headers: { accept: 'application/json' },
@@ -326,6 +335,7 @@ export async function fetchJupiterQuote(params: {
           cache: 'no-store',
         });
         if (resp.status === 429 || resp.status >= 500) {
+          lastWasRateLimited = resp.status === 429;
           lastErr = new Error(`Jupiter quote HTTP ${resp.status}`);
           continue;
         }

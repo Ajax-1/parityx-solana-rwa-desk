@@ -1,6 +1,6 @@
 import { PublicKey } from '@solana/web3.js';
 import { NextRequest, NextResponse } from 'next/server';
-import { getAssetBySymbol } from '@/lib/assets';
+import { getAssetBySymbol, XSTOCK_ASSETS } from '@/lib/assets';
 import { checkIpRateLimit } from '@/lib/server/cache';
 import { getSolanaOnchainMultiTokens } from '@/lib/server/coingecko';
 import {
@@ -72,14 +72,15 @@ export async function POST(req: NextRequest) {
     }
 
     const [t22Map, ocRes] = await Promise.all([
-      getToken2022MintTelemetryMap([asset]),
-      getSolanaOnchainMultiTokens([asset.solanaMint]),
+      getToken2022MintTelemetryMap(XSTOCK_ASSETS),
+      getSolanaOnchainMultiTokens(XSTOCK_ASSETS.map((a) => a.solanaMint)),
     ]);
 
     const t22 = t22Map.get(asset.solanaMint)!;
-    const rawPoolPrice = Number(
-      ocRes.data.data?.[0]?.attributes?.price_usd ?? 0
+    const ocEntry = (ocRes.data.data ?? []).find(
+      (entry) => entry.attributes.address === asset.solanaMint
     );
+    const rawPoolPrice = Number(ocEntry?.attributes?.price_usd ?? 0);
     const calibratedRefPriceUsd =
       rawPoolPrice > 0 && t22.activeMultiplier > 0
         ? rawPoolPrice / t22.activeMultiplier
